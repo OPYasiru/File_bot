@@ -522,6 +522,7 @@ bot.on(['message'], async (ctx) => {
     }
 
     if (state && state.mode) {
+      // Fast Parallel Chunks + Blocked User Cleanup + Summary Broadcast Logic
       if (state.mode === 'awaiting_broadcast_msg') {
         await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
         const statusMsg = await ctx.reply('⏳ Broadcasting message in progress...');
@@ -537,27 +538,53 @@ bot.on(['message'], async (ctx) => {
         }
 
         let success = 0;
-        let failed = 0;
+        let blockedCount = 0;
+        let failedOther = 0;
+        const blockedUsers = [];
+        const chunkSize = 25;
 
-        for (const u of users) {
-          try {
-            await ctx.telegram.copyMessage(u._id, ctx.chat.id, ctx.message.message_id);
-            success++;
-          } catch (e) {
-            failed++;
-          }
+        for (let i = 0; i < users.length; i += chunkSize) {
+          const chunk = users.slice(i, i + chunkSize);
+          await Promise.all(
+            chunk.map(async (u) => {
+              try {
+                await ctx.telegram.copyMessage(u._id, ctx.chat.id, ctx.message.message_id);
+                success++;
+              } catch (e) {
+                const desc = (e && e.description) ? e.description.toLowerCase() : '';
+                if (desc.includes('blocked') || desc.includes('deactivated')) {
+                  blockedCount++;
+                  blockedUsers.push(u._id);
+                } else {
+                  failedOther++;
+                }
+              }
+            })
+          );
         }
+
+        if (blockedUsers.length > 0) {
+          db.collection('users').deleteMany({ _id: { $in: blockedUsers } })
+            .catch(err => console.error('Cleanup blocked users error:', err.message));
+        }
+
+        const summaryText = 
+          `📢 **Broadcast Completed!**\n\n` +
+          `👥 **Total Targeted:** \`${users.length}\`\n` +
+          `✅ **Successfully Sent:** \`${success}\`\n` +
+          `🚫 **Blocked Users:** \`${blockedCount}\`\n` +
+          `⚠️ **Failed (Other):** \`${failedOther}\`\n\n` +
+          (blockedCount > 0 ? `🧹 *Cleaned ${blockedCount} inactive users from Database.*` : `✨ *All users active.*`);
 
         return ctx.telegram.editMessageText(
           ctx.chat.id,
           statusMsg.message_id,
           null,
-          `📢 **Broadcast Completed!**\n\n✅ Success: \`${success}\`\n❌ Failed: \`${failed}\`\n👥 Total Targeted: \`${users.length}\``,
+          summaryText,
           { parse_mode: 'Markdown' }
         );
       }
 
-      // Safe Forward Detection (Fixed Syntax Error)
       if (state.mode === 'awaiting_fsub_forward') {
         const fwdChat = ctx.message.forward_from_chat;
         if (fwdChat && (fwdChat.type === 'channel' || fwdChat.type === 'supergroup')) {
@@ -572,7 +599,8 @@ bot.on(['message'], async (ctx) => {
             await db.collection('settings').updateOne(
               { _id: 'config' },
               { 
-                $push: { fsub_channels: { id: String(fwdChat.id), title: channelTitle, link: inviteLink } },$unset: { admin_state: "" }
+                $push: { fsub_channels: { id: String(fwdChat.id), title: channelTitle, link: inviteLink } },
+                $unset: { admin_state: "" }
               }
             );
             await getSettings(db, true);
@@ -595,14 +623,14 @@ bot.on(['message'], async (ctx) => {
       if (state.mode === 'awaiting_welcome_text') {
         await db.collection('settings').updateOne(
           { _id: 'config' }, 
-          { $set: { welcome_text: ctx.message.text },$unset: { admin_state: "" } }
+          { $set: { welcome_text: ctx.message.text }, $unset: { admin_state: "" } }
         );
         await getSettings(db, true);
         return ctx.reply('✅ Welcome Message updated successfully!');
       } else if (state.mode === 'awaiting_warning_text') {
         await db.collection('settings').updateOne(
           { _id: 'config' }, 
-          { $set: { warning_text: ctx.message.text },$unset: { admin_state: "" } }
+          { $set: { warning_text: ctx.message.text }, $unset: { admin_state: "" } }
         );
         await getSettings(db, true);
         return ctx.reply('✅ Warning Message updated successfully!');
