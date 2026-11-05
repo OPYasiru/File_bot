@@ -250,6 +250,21 @@ bot.start(async (ctx) => {
           delete_at: deleteAt
         }).catch(err => console.error('Deletion queue save error:', err.message));
       }
+
+      // --- EVENT BOT BACKGROUND SYNC (FIRE-AND-FORGET) ---
+      try {
+        fetch('https://event-bot-sigma.vercel.app/api/claim', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userId: ctx.from.id,
+            fileKey: payload
+          })
+        }).catch(() => {});
+      } catch (e) {}
+      // ---------------------------------------------------
+
+      
     } else {
       return ctx.reply('❌ No available files found for this link.');
     }
