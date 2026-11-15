@@ -203,9 +203,14 @@ bot.start(async (ctx) => {
       }
     } else if (payload.startsWith('MULTI_')) {
       try {
-        const b64Part = payload.replace('MULTI_', '');
-        const idsStr = safeBase64Decode(b64Part).toString('utf-8');
-        msgIdsToSend = idsStr.split(',').map(Number).filter(id => !isNaN(id) && id > 0);
+        const codePart = payload.replace('MULTI_', '');
+        const batchDoc = await db.collection('batches').findOne({ _id: codePart });
+        if (batchDoc && Array.isArray(batchDoc.ids)) {
+          msgIdsToSend = batchDoc.ids;
+        } else {
+          const idsStr = safeBase64Decode(codePart).toString('utf-8');
+          msgIdsToSend = idsStr.split(',').map(Number).filter(id => !isNaN(id) && id > 0);
+        }
       } catch (err) {
         console.error('Multi decode error:', err);
       }
@@ -251,20 +256,6 @@ bot.start(async (ctx) => {
         }).catch(err => console.error('Deletion queue save error:', err.message));
       }
 
-      // --- EVENT BOT BACKGROUND SYNC (FIRE-AND-FORGET) ---
-      try {
-        fetch('https://event-bot-sigma.vercel.app/api/claim', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: ctx.from.id,
-            fileKey: payload
-          })
-        }).catch(() => {});
-      } catch (e) {}
-      // ---------------------------------------------------
-
-      
     } else {
       return ctx.reply('❌ No available files found for this link.');
     }
@@ -527,8 +518,14 @@ bot.on(['message'], async (ctx) => {
         await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
 
         allIds.sort((a, b) => a - b);
-        const payload = Buffer.from(allIds.join(',')).toString('base64');
-        const link = `https://t.me/${BOT_USERNAME}?start=MULTI_${payload}`;
+        const shortCode = Math.random().toString(36).substring(2, 10);
+        await db.collection('batches').insertOne({
+          _id: shortCode,
+          ids: allIds,
+          created_at: new Date()
+        });
+
+        const link = `https://t.me/${BOT_USERNAME}?start=MULTI_${shortCode}`;
 
         return ctx.reply(`🔥 Hot Lanka Exclusive 🔥\n${link}`, Markup.removeKeyboard());
       } else {
