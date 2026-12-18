@@ -13,7 +13,9 @@ async function getDb() {
     cachedClient = new MongoClient(MONGODB_URI, {
       maxPoolSize: 10,
       minPoolSize: 1,
-      maxIdleTimeMS: 60000
+      maxIdleTimeMS: 60000,
+      serverSelectionTimeoutMS: 10000,
+      socketTimeoutMS: 45000
     });
     await cachedClient.connect();
   }
@@ -479,6 +481,7 @@ bot.action('add_fsub', async (ctx) => {
 });
 
 bot.action(/^del_fsub_(.+)$/, async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
   const chId = ctx.match[1];
   const db = await getDb();
   await db.collection('settings').updateOne({ _id: 'config' }, { $pull: { fsub_channels: { id: chId } } });
@@ -850,10 +853,9 @@ bot.on(['message'], async (ctx) => {
 });
 
 module.exports = async (req, res) => {
-  await setupBotCommands();
-
   if (req.method === 'POST') {
     try {
+      await setupBotCommands();
       if (req.body && typeof req.body === 'object') {
         await bot.handleUpdate(req.body);
       }
