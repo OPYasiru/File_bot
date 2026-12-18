@@ -506,7 +506,6 @@ bot.command('temp', async (ctx) => {
 
   return ctx.reply(
     '⚡ Temporary Link Mode\n\n' +
-    'Send 1 or more videos/photos/files now.\n' +
     'Tap "✅ Done" below when finished:',
     Markup.keyboard([
       ['✅ Done', '❌ Cancel']
