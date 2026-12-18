@@ -178,6 +178,50 @@ bot.start(async (ctx) => {
       }
     }
 
+    if (payload.startsWith('TEMP_')) {
+      try {
+        const tempCode = payload.replace('TEMP_', '');
+        const tempDoc = await db.collection('temp_files').findOne({ _id: tempCode });
+
+        if (!tempDoc || !Array.isArray(tempDoc.files) || tempDoc.files.length === 0) {
+          return ctx.reply('❌ Invalid or expired temporary link.');
+        }
+
+        const sendPromises = tempDoc.files.map(f => {
+          const opts = { protect_content: settings.protect_content };
+          if (f.type === 'video') return ctx.telegram.sendVideo(ctx.chat.id, f.file_id, opts).catch(() => null);
+          if (f.type === 'photo') return ctx.telegram.sendPhoto(ctx.chat.id, f.file_id, opts).catch(() => null);
+          if (f.type === 'audio') return ctx.telegram.sendAudio(ctx.chat.id, f.file_id, opts).catch(() => null);
+          return ctx.telegram.sendDocument(ctx.chat.id, f.file_id, opts).catch(() => null);
+        });
+
+        const results = await Promise.all(sendPromises);
+        const sentMsgIds = results.filter(Boolean).map(res => res.message_id);
+
+        if (sentMsgIds.length > 0) {
+          let warnText = settings.warning_text.replace('{time}', formatDuration(settings.delete_delay_minutes));
+          warnText = formatUserText(warnText, ctx.from);
+          const warnMsg = await ctx.reply(warnText, { parse_mode: 'HTML' });
+          sentMsgIds.push(warnMsg.message_id);
+
+          if (settings.auto_delete) {
+            const deleteAt = new Date(Date.now() + settings.delete_delay_minutes * 60 * 1000);
+            db.collection('deletion_queue').insertOne({
+              chat_id: ctx.chat.id,
+              message_ids: sentMsgIds,
+              delete_at: deleteAt
+            }).catch(err => console.error('Deletion queue save error:', err.message));
+          }
+        } else {
+          return ctx.reply('❌ No available files found for this link.');
+        }
+        return;
+      } catch (err) {
+        console.error('Temp link error:', err);
+        return ctx.reply('❌ Error loading temporary files.');
+      }
+    }
+
     let msgIdsToSend = [];
 
     if (payload.startsWith('DW5')) {
@@ -452,6 +496,24 @@ bot.command('batch', async (ctx) => {
   return ctx.reply('Select Batch Mode:', keyboard);
 });
 
+bot.command('temp', async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return;
+  const db = await getDb();
+  await db.collection('settings').updateOne(
+    { _id: 'config' },
+    { $set: { admin_state: { mode: 'awaiting_temp_files', files: [] } } }
+  );
+
+  return ctx.reply(
+    '⚡ **Temporary Link Mode (No DB Channel Save):**\n\n' +
+    'Send 1 or more videos/photos/files now. They will NOT be saved to the DB Channel.\n' +
+    'Tap "🏁 Done Temp" below when finished:',
+    Markup.keyboard([
+      ['🏁 Done Temp', '❌ Cancel']
+    ]).resize()
+  );
+});
+
 bot.action('batch_mode_multi', async (ctx) => {
   if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
   const db = await getDb();
@@ -530,6 +592,29 @@ bot.on(['message'], async (ctx) => {
         return ctx.reply(`🔥 Hot Lanka Exclusive 🔥\n${link}`, Markup.removeKeyboard());
       } else {
         return ctx.reply('No active batch session found.', Markup.removeKeyboard());
+      }
+    }
+
+    if (text === '🏁 Done Temp') {
+      if (state && state.mode === 'awaiting_temp_files') {
+        const files = state.files || [];
+        if (files.length === 0) {
+          return ctx.reply('⚠️ No files received yet. Please send a file first!');
+        }
+
+        await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
+
+        const shortCode = Math.random().toString(36).substring(2, 10);
+        await db.collection('temp_files').insertOne({
+          _id: shortCode,
+          files: files,
+          created_at: new Date()
+        });
+
+        const link = `https://t.me/${BOT_USERNAME}?start=TEMP_${shortCode}`;
+        return ctx.reply(`🔥 Hot Lanka Exclusive 🔥\n${link}`, Markup.removeKeyboard());
+      } else {
+        return ctx.reply('No active temp session found.', Markup.removeKeyboard());
       }
     }
 
@@ -690,6 +775,24 @@ bot.on(['message'], async (ctx) => {
           await db.collection('settings').updateOne(
             { _id: 'config' },
             { $addToSet: { 'admin_state.ids': fwdId } }
+          );
+        }
+        return;
+      }
+
+      else if (state.mode === 'awaiting_temp_files') {
+        let fileObj = null;
+        if (ctx.message.video) fileObj = { type: 'video', file_id: ctx.message.video.file_id };
+        else if (ctx.message.document) fileObj = { type: 'document', file_id: ctx.message.document.file_id };
+        else if (ctx.message.photo) {
+          const largest = ctx.message.photo[ctx.message.photo.length - 1];
+          fileObj = { type: 'photo', file_id: largest.file_id };
+        } else if (ctx.message.audio) fileObj = { type: 'audio', file_id: ctx.message.audio.file_id };
+
+        if (fileObj) {
+          await db.collection('settings').updateOne(
+            { _id: 'config' },
+            { $push: { 'admin_state.files': fileObj } }
           );
         }
         return;
