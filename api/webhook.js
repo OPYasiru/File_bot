@@ -50,6 +50,35 @@ async function getSettings(db, forceRefresh = false) {
 
 const bot = new Telegraf(BOT_TOKEN);
 
+// Admin-only command menu setup (runs once per cold start)
+let commandsConfigured = false;
+async function setupBotCommands() {
+  if (commandsConfigured) return;
+  try {
+    // Normal users see only /start
+    await bot.telegram.setMyCommands(
+      [{ command: 'start', description: 'Start the bot & get files' }],
+      { scope: { type: 'default' } }
+    );
+
+    // Admin sees full menu with /temp directly under /batch
+    await bot.telegram.setMyCommands(
+      [
+        { command: 'start', description: 'Start the bot & get files' },
+        { command: 'settings', description: 'Open admin control panel' },
+        { command: 'batch', description: 'Create a batch link for files' },
+        { command: 'temp', description: 'Create temporary file link' },
+        { command: 'broadcast', description: 'Broadcast message to users' },
+        { command: 'cancel', description: 'Cancel current operation' }
+      ],
+      { scope: { type: 'chat', chat_id: Number(ADMIN_ID) } }
+    );
+    commandsConfigured = true;
+  } catch (err) {
+    console.error('Command menu setup error:', err.message);
+  }
+}
+
 function formatUserText(text, user) {
   if (!text) return '';
   const firstName = (user && user.first_name) ? user.first_name : '';
@@ -594,7 +623,7 @@ bot.on(['message'], async (ctx) => {
       }
     }
 
-    if (text === '🏁 Done Temp') {
+    if (text === '✅ Done') {
       if (state && state.mode === 'awaiting_temp_files') {
         const files = state.files || [];
         if (files.length === 0) {
@@ -821,6 +850,8 @@ bot.on(['message'], async (ctx) => {
 });
 
 module.exports = async (req, res) => {
+  await setupBotCommands();
+
   if (req.method === 'POST') {
     try {
       if (req.body && typeof req.body === 'object') {
