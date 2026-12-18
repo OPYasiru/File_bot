@@ -534,7 +534,7 @@ bot.command('temp', async (ctx) => {
   );
 
   return ctx.reply(
-    '⚡ Temporary Link Mode\n' +
+    'Temporary Link Mode\n' +
     'Tap "✅ Done" below when finished:',
     Markup.keyboard([
       ['✅ Done', '❌ Cancel']
