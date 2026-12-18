@@ -505,11 +505,11 @@ bot.command('temp', async (ctx) => {
   );
 
   return ctx.reply(
-    '⚡ **Temporary Link Mode (No DB Channel Save):**\n\n' +
-    'Send 1 or more videos/photos/files now. They will NOT be saved to the DB Channel.\n' +
-    'Tap "🏁 Done Temp" below when finished:',
+    '⚡ Temporary Link Mode\n\n' +
+    'Send 1 or more videos/photos/files now.\n' +
+    'Tap "✅ Done" below when finished:',
     Markup.keyboard([
-      ['🏁 Done Temp', '❌ Cancel']
+      ['✅ Done', '❌ Cancel']
     ]).resize()
   );
 });
