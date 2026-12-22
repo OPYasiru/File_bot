@@ -842,19 +842,25 @@ bot.on(['message'], async (ctx) => {
 
         return ctx.reply(
           'Add buttons?\nFormat: Button - https://link.com',
-          Markup.inlineKeyboard([
-            [
-              Markup.button.callback('⏭ Skip', 'bc_skip_buttons'),
-              Markup.button.callback('❌ Cancel', 'bc_cancel')
-            ]
-          ])
+          {
+            disable_web_page_preview: true,
+            ...Markup.inlineKeyboard([
+              [
+                Markup.button.callback('⏭ Skip', 'bc_skip_buttons'),
+                Markup.button.callback('❌ Cancel', 'bc_cancel')
+              ]
+            ])
+          }
         );
       }
 
       if (state.mode === 'awaiting_broadcast_buttons') {
         const buttons = parseBroadcastButtons(text);
         if (buttons.length === 0) {
-          return ctx.reply('Invalid format.\nUse: Button - https://link.com');
+          return ctx.reply(
+            'Invalid format.\nUse: Button - https://link.com',
+            { disable_web_page_preview: true }
+          );
         }
 
         state.mode = 'awaiting_broadcast_confirm';
