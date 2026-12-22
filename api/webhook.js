@@ -143,6 +143,48 @@ function decodeOldCodeX(buf) {
   return null;
 }
 
+function parseBroadcastButtons(rawText) {
+  const rows = [];
+  if (!rawText) return rows;
+  const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const parts = line.split('|').map(p => p.trim()).filter(Boolean);
+    const row = [];
+    for (const part of parts) {
+      const sepIdx = part.lastIndexOf(' - ');
+      if (sepIdx === -1) continue;
+      const label = part.slice(0, sepIdx).trim();
+      const url = part.slice(sepIdx + 3).trim();
+      if (label && /^https?:\/\//i.test(url)) {
+        row.push({ text: label, url });
+      }
+    }
+    if (row.length > 0) rows.push(row);
+  }
+  return rows;
+}
+
+async function sendBroadcastPreview(ctx, db, state) {
+  const totalUsers = await db.collection('users').estimatedDocumentCount().catch(() => 0);
+  const copyOpts = {};
+  if (state.buttons && state.buttons.length > 0) {
+    copyOpts.reply_markup = { inline_keyboard: state.buttons };
+  }
+
+  await ctx.telegram.copyMessage(ctx.chat.id, state.chat_id, state.message_id, copyOpts);
+  return ctx.reply(
+    `Send to ~${totalUsers} users?`,
+    Markup.inlineKeyboard([
+      [
+        Markup.button.callback('✅ Send', 'bc_confirm_send'),
+        Markup.button.callback('❌ Cancel', 'bc_cancel')
+      ]
+    ])
+  );
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
 async function buildPanel(db) {
   const [settings, totalUsers, pendingDeletions] = await Promise.all([
     getSettings(db, true),
@@ -174,6 +216,9 @@ async function buildPanel(db) {
     [
       Markup.button.callback('🚀 Start Text', 'edit_welcome'),
       Markup.button.callback('⚠️ Warning Text', 'edit_warning')
+    ],
+    [
+      Markup.button.callback('🔄 Refresh', 'refresh_panel')
     ]
   ]);
 
@@ -230,10 +275,6 @@ bot.start(async (ctx) => {
         const sentMsgIds = results.filter(Boolean).map(res => res.message_id);
 
         if (sentMsgIds.length > 0) {
-          if (ctx.message && ctx.message.message_id) {
-            sentMsgIds.push(ctx.message.message_id);
-          }
-
           let warnText = settings.warning_text.replace('{time}', formatDuration(settings.delete_delay_minutes));
           warnText = formatUserText(warnText, ctx.from);
           const warnMsg = await ctx.reply(warnText, { parse_mode: 'HTML' });
@@ -321,10 +362,6 @@ bot.start(async (ctx) => {
     const sentMsgIds = results.filter(Boolean).map(res => res.message_id);
 
     if (sentMsgIds.length > 0) {
-      if (ctx.message && ctx.message.message_id) {
-        sentMsgIds.push(ctx.message.message_id);
-      }
-
       let warnText = settings.warning_text.replace('{time}', formatDuration(settings.delete_delay_minutes));
       warnText = formatUserText(warnText, ctx.from);
       const warnMsg = await ctx.reply(warnText, { parse_mode: 'HTML' });
@@ -364,7 +401,7 @@ bot.command('broadcast', async (ctx) => {
     { _id: 'config' },
     { $set: { admin_state: { mode: 'awaiting_broadcast_msg' } } }
   );
-  return ctx.reply('📢 **Broadcast Mode:**\n\nPlease send or forward the message you want to broadcast to all users (Text, Photo, Video, etc.).\n\nSend /cancel to abort.', { parse_mode: 'Markdown' });
+  return ctx.reply('Send the message to broadcast.');
 });
 
 bot.command('cancel', async (ctx) => {
@@ -375,6 +412,136 @@ bot.command('cancel', async (ctx) => {
     { $unset: { admin_state: "" } }
   );
   return ctx.reply('🚫 Operation cancelled.', Markup.removeKeyboard());
+});
+
+bot.action('refresh_panel', async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const db = await getDb();
+  const { panelText, keyboard } = await buildPanel(db);
+  await ctx.answerCbQuery('Refreshed!');
+  return ctx.editMessageText(panelText, { parse_mode: 'Markdown', ...keyboard }).catch(() => {});
+});
+
+bot.action('bc_skip_buttons', async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const db = await getDb();
+  const config = await db.collection('settings').findOne({ _id: 'config' });
+  const state = config && config.admin_state ? config.admin_state : null;
+
+  if (!state || state.mode !== 'awaiting_broadcast_buttons') {
+    return ctx.answerCbQuery('No active broadcast.');
+  }
+
+  state.mode = 'awaiting_broadcast_confirm';
+  state.buttons = [];
+  await db.collection('settings').updateOne({ _id: 'config' }, { $set: { admin_state: state } });
+
+  await ctx.answerCbQuery();
+  await ctx.editMessageText('Preview:').catch(() => {});
+  return sendBroadcastPreview(ctx, db, state);
+});
+
+bot.action('bc_cancel', async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const db = await getDb();
+  await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
+  await ctx.answerCbQuery('Cancelled');
+  return ctx.editMessageText('Broadcast cancelled.').catch(() => {});
+});
+
+bot.action('bc_confirm_send', async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const db = await getDb();
+  const config = await db.collection('settings').findOne({ _id: 'config' });
+  const state = config && config.admin_state ? config.admin_state : null;
+
+  if (!state || state.mode !== 'awaiting_broadcast_confirm') {
+    return ctx.answerCbQuery('No active broadcast.');
+  }
+
+  await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
+  await ctx.answerCbQuery('Starting...');
+  const statusMsg = await ctx.editMessageText('Sending broadcast...').catch(() => ctx.reply('Sending broadcast...'));
+
+  const users = await db.collection('users').find({}, { projection: { _id: 1 } }).toArray();
+  if (users.length === 0) {
+    return ctx.telegram.editMessageText(
+      ctx.chat.id,
+      statusMsg.message_id,
+      null,
+      'No users found.'
+    );
+  }
+
+  const copyOpts = {};
+  if (state.buttons && state.buttons.length > 0) {
+    copyOpts.reply_markup = { inline_keyboard: state.buttons };
+  }
+
+  let success = 0;
+  let blockedCount = 0;
+  let failedOther = 0;
+  const blockedUsers = [];
+  const chunkSize = 25;
+
+  for (let i = 0; i < users.length; i += chunkSize) {
+    const chunk = users.slice(i, i + chunkSize);
+    await Promise.all(
+      chunk.map(async (u) => {
+        try {
+          await ctx.telegram.copyMessage(u._id, state.chat_id, state.message_id, copyOpts);
+          success++;
+        } catch (e) {
+          const code = e && e.response ? e.response.error_code : 0;
+          const desc = (e && e.description) ? e.description.toLowerCase() : '';
+          if (code === 429 && e.response && e.response.parameters && e.response.parameters.retry_after) {
+            const waitSec = e.response.parameters.retry_after;
+            await sleep((waitSec + 1) * 1000);
+            try {
+              await ctx.telegram.copyMessage(u._id, state.chat_id, state.message_id, copyOpts);
+              success++;
+            } catch (retryErr) {
+              const rDesc = (retryErr && retryErr.description) ? retryErr.description.toLowerCase() : '';
+              if (rDesc.includes('blocked') || rDesc.includes('deactivated')) {
+                blockedCount++;
+                blockedUsers.push(u._id);
+              } else {
+                failedOther++;
+              }
+            }
+          } else if (desc.includes('blocked') || desc.includes('deactivated')) {
+            blockedCount++;
+            blockedUsers.push(u._id);
+          } else {
+            failedOther++;
+          }
+        }
+      })
+    );
+
+    if (i + chunkSize < users.length) {
+      await sleep(1000);
+    }
+  }
+
+  if (blockedUsers.length > 0) {
+    db.collection('users').deleteMany({ _id: { $in: blockedUsers } })
+      .catch(err => console.error('Cleanup blocked users error:', err.message));
+  }
+
+  const summaryText =
+    `Broadcast Done!\n\n` +
+    `Total: ${users.length}\n` +
+    `Sent: ${success}\n` +
+    `Blocked: ${blockedCount}\n` +
+    `Failed: ${failedOther}`;
+
+  return ctx.telegram.editMessageText(
+    ctx.chat.id,
+    statusMsg.message_id,
+    null,
+    summaryText
+  );
 });
 
 bot.action(/^(toggle_fsub|toggle_protect|toggle_autodel)$/, async (ctx) => {
@@ -658,67 +825,47 @@ bot.on(['message'], async (ctx) => {
     }
 
     if (state && state.mode) {
-      // Fast Parallel Chunks + Blocked User Cleanup + Summary Broadcast Logic
       if (state.mode === 'awaiting_broadcast_msg') {
-        await db.collection('settings').updateOne({ _id: 'config' }, { $unset: { admin_state: "" } });
-        const statusMsg = await ctx.reply('⏳ Broadcasting message in progress...');
-
-        const users = await db.collection('users').find({}, { projection: { _id: 1 } }).toArray();
-        if (users.length === 0) {
-          return ctx.telegram.editMessageText(
-            ctx.chat.id,
-            statusMsg.message_id,
-            null,
-            '⚠️ Total users in database is 0. No users to broadcast yet!'
-          );
-        }
-
-        let success = 0;
-        let blockedCount = 0;
-        let failedOther = 0;
-        const blockedUsers = [];
-        const chunkSize = 25;
-
-        for (let i = 0; i < users.length; i += chunkSize) {
-          const chunk = users.slice(i, i + chunkSize);
-          await Promise.all(
-            chunk.map(async (u) => {
-              try {
-                await ctx.telegram.copyMessage(u._id, ctx.chat.id, ctx.message.message_id);
-                success++;
-              } catch (e) {
-                const desc = (e && e.description) ? e.description.toLowerCase() : '';
-                if (desc.includes('blocked') || desc.includes('deactivated')) {
-                  blockedCount++;
-                  blockedUsers.push(u._id);
-                } else {
-                  failedOther++;
-                }
+        await db.collection('settings').updateOne(
+          { _id: 'config' },
+          {
+            $set: {
+              admin_state: {
+                mode: 'awaiting_broadcast_buttons',
+                chat_id: ctx.chat.id,
+                message_id: ctx.message.message_id,
+                buttons: []
               }
-            })
-          );
-        }
-
-        if (blockedUsers.length > 0) {
-          db.collection('users').deleteMany({ _id: { $in: blockedUsers } })
-            .catch(err => console.error('Cleanup blocked users error:', err.message));
-        }
-
-        const summaryText = 
-          `📢 **Broadcast Completed!**\n\n` +
-          `👥 **Total Targeted:** \`${users.length}\`\n` +
-          `✅ **Successfully Sent:** \`${success}\`\n` +
-          `🚫 **Blocked Users:** \`${blockedCount}\`\n` +
-          `⚠️ **Failed (Other):** \`${failedOther}\`\n\n` +
-          (blockedCount > 0 ? `🧹 *Cleaned ${blockedCount} inactive users from Database.*` : `✨ *All users active.*`);
-
-        return ctx.telegram.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          null,
-          summaryText,
-          { parse_mode: 'Markdown' }
+            }
+          }
         );
+
+        return ctx.reply(
+          'Add buttons?\nFormat: Button - https://link.com',
+          Markup.inlineKeyboard([
+            [
+              Markup.button.callback('⏭ Skip', 'bc_skip_buttons'),
+              Markup.button.callback('❌ Cancel', 'bc_cancel')
+            ]
+          ])
+        );
+      }
+
+      if (state.mode === 'awaiting_broadcast_buttons') {
+        const buttons = parseBroadcastButtons(text);
+        if (buttons.length === 0) {
+          return ctx.reply('Invalid format.\nUse: Button - https://link.com');
+        }
+
+        state.mode = 'awaiting_broadcast_confirm';
+        state.buttons = buttons;
+        await db.collection('settings').updateOne(
+          { _id: 'config' },
+          { $set: { admin_state: state } }
+        );
+
+        await ctx.reply('Preview:');
+        return sendBroadcastPreview(ctx, db, state);
       }
 
       if (state.mode === 'awaiting_fsub_forward') {
