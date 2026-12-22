@@ -275,6 +275,10 @@ bot.start(async (ctx) => {
         const sentMsgIds = results.filter(Boolean).map(res => res.message_id);
 
         if (sentMsgIds.length > 0) {
+          if (ctx.message && ctx.message.message_id) {
+            sentMsgIds.push(ctx.message.message_id);
+          }
+
           let warnText = settings.warning_text.replace('{time}', formatDuration(settings.delete_delay_minutes));
           warnText = formatUserText(warnText, ctx.from);
           const warnMsg = await ctx.reply(warnText, { parse_mode: 'HTML' });
@@ -362,6 +366,10 @@ bot.start(async (ctx) => {
     const sentMsgIds = results.filter(Boolean).map(res => res.message_id);
 
     if (sentMsgIds.length > 0) {
+      if (ctx.message && ctx.message.message_id) {
+        sentMsgIds.push(ctx.message.message_id);
+      }
+
       let warnText = settings.warning_text.replace('{time}', formatDuration(settings.delete_delay_minutes));
       warnText = formatUserText(warnText, ctx.from);
       const warnMsg = await ctx.reply(warnText, { parse_mode: 'HTML' });
