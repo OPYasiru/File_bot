@@ -50,7 +50,9 @@ async function getSettings(db, forceRefresh = false) {
   return s;
 }
 
-const bot = new Telegraf(BOT_TOKEN);
+const bot = new Telegraf(BOT_TOKEN, {
+  handlerTimeout: 300000
+});
 
 // Admin-only command menu setup (runs once per cold start)
 let commandsConfigured = false;
@@ -184,6 +186,151 @@ async function sendBroadcastPreview(ctx, db, state) {
 }
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function runBroadcastJob(ctx, db, job, statusMsgId) {
+  const startTime = Date.now();
+  const maxRunMs = 55000;
+  const chunkSize = 25;
+  const copyOpts = {};
+  if (job.buttons && job.buttons.length > 0) {
+    copyOpts.reply_markup = { inline_keyboard: job.buttons };
+  }
+
+  let sent = job.sent || 0;
+  let blocked = job.blocked || 0;
+  let failed = job.failed || 0;
+  let lastUserId = job.last_user_id || 0;
+  const total = job.total || 0;
+  let chunksProcessed = 0;
+
+  while (true) {
+    if (Date.now() - startTime > maxRunMs) {
+      await db.collection('broadcast_jobs').updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            last_user_id: lastUserId,
+            sent,
+            blocked,
+            failed,
+            status: 'paused',
+            updated_at: new Date()
+          }
+        }
+      );
+
+      return ctx.telegram.editMessageText(
+        ctx.chat.id,
+        statusMsgId,
+        null,
+        `Paused at ${sent + blocked + failed} / ${total}\nSent: ${sent}\nBlocked: ${blocked}\nFailed: ${failed}`,
+        Markup.inlineKeyboard([
+          [
+            Markup.button.callback('▶️ Resume', `bc_resume_${job._id}`),
+            Markup.button.callback('❌ Cancel', `bc_stop_${job._id}`)
+          ]
+        ])
+      ).catch(() => {});
+    }
+
+    const users = await db.collection('users')
+      .find({ _id: { $gt: lastUserId } }, { projection: { _id: 1 } })
+      .sort({ _id: 1 })
+      .limit(chunkSize)
+      .toArray();
+
+    if (users.length === 0) {
+      await db.collection('broadcast_jobs').updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            last_user_id: lastUserId,
+            sent,
+            blocked,
+            failed,
+            status: 'completed',
+            updated_at: new Date()
+          }
+        }
+      );
+
+      return ctx.telegram.editMessageText(
+        ctx.chat.id,
+        statusMsgId,
+        null,
+        `Broadcast Done!\n\nTotal: ${total}\nSent: ${sent}\nBlocked: ${blocked}\nFailed: ${failed}`
+      ).catch(() => {});
+    }
+
+    const blockedUsers = [];
+    await Promise.all(
+      users.map(async (u) => {
+        try {
+          await ctx.telegram.copyMessage(u._id, job.chat_id, job.message_id, copyOpts);
+          sent++;
+        } catch (e) {
+          const code = e && e.response ? e.response.error_code : 0;
+          const desc = (e && e.description) ? e.description.toLowerCase() : '';
+          if (code === 429 && e.response && e.response.parameters && e.response.parameters.retry_after) {
+            const waitSec = Math.min(e.response.parameters.retry_after, 10);
+            await sleep((waitSec + 1) * 1000);
+            try {
+              await ctx.telegram.copyMessage(u._id, job.chat_id, job.message_id, copyOpts);
+              sent++;
+            } catch (retryErr) {
+              const rDesc = (retryErr && retryErr.description) ? retryErr.description.toLowerCase() : '';
+              if (rDesc.includes('blocked') || rDesc.includes('deactivated')) {
+                blocked++;
+                blockedUsers.push(u._id);
+              } else {
+                failed++;
+              }
+            }
+          } else if (desc.includes('blocked') || desc.includes('deactivated')) {
+            blocked++;
+            blockedUsers.push(u._id);
+          } else {
+            failed++;
+          }
+        }
+      })
+    );
+
+    if (blockedUsers.length > 0) {
+      db.collection('users').deleteMany({ _id: { $in: blockedUsers } })
+        .catch(err => console.error('Cleanup blocked users error:', err.message));
+    }
+
+    lastUserId = users[users.length - 1]._id;
+    chunksProcessed++;
+
+    await db.collection('broadcast_jobs').updateOne(
+      { _id: job._id },
+      {
+        $set: {
+          last_user_id: lastUserId,
+          sent,
+          blocked,
+          failed,
+          updated_at: new Date()
+        }
+      }
+    );
+
+    if (chunksProcessed % 4 === 0) {
+      await ctx.telegram.editMessageText(
+        ctx.chat.id,
+        statusMsgId,
+        null,
+        `Sending... ${sent + blocked + failed} / ${total}\nSent: ${sent}\nBlocked: ${blocked}\nFailed: ${failed}`
+      ).catch(() => {});
+    }
+
+    if (users.length === chunkSize) {
+      await sleep(300);
+    }
+  }
+}
 
 async function buildPanel(db) {
   const [settings, totalUsers, pendingDeletions] = await Promise.all([
@@ -471,8 +618,8 @@ bot.action('bc_confirm_send', async (ctx) => {
   await ctx.answerCbQuery('Starting...');
   const statusMsg = await ctx.editMessageText('Sending broadcast...').catch(() => ctx.reply('Sending broadcast...'));
 
-  const users = await db.collection('users').find({}, { projection: { _id: 1 } }).toArray();
-  if (users.length === 0) {
+  const totalUsers = await db.collection('users').estimatedDocumentCount().catch(() => 0);
+  if (totalUsers === 0) {
     return ctx.telegram.editMessageText(
       ctx.chat.id,
       statusMsg.message_id,
@@ -481,75 +628,57 @@ bot.action('bc_confirm_send', async (ctx) => {
     );
   }
 
-  const copyOpts = {};
-  if (state.buttons && state.buttons.length > 0) {
-    copyOpts.reply_markup = { inline_keyboard: state.buttons };
+  const jobId = Math.random().toString(36).substring(2, 10);
+  const job = {
+    _id: jobId,
+    chat_id: state.chat_id,
+    message_id: state.message_id,
+    buttons: state.buttons || [],
+    last_user_id: 0,
+    total: totalUsers,
+    sent: 0,
+    blocked: 0,
+    failed: 0,
+    status: 'running',
+    created_at: new Date(),
+    updated_at: new Date()
+  };
+
+  await db.collection('broadcast_jobs').insertOne(job);
+  return runBroadcastJob(ctx, db, job, statusMsg.message_id);
+});
+
+bot.action(/^bc_resume_(.+)$/, async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const jobId = ctx.match[1];
+  const db = await getDb();
+  const job = await db.collection('broadcast_jobs').findOne({ _id: jobId });
+
+  if (!job || job.status === 'completed' || job.status === 'cancelled') {
+    return ctx.answerCbQuery('Job not available.');
   }
 
-  let success = 0;
-  let blockedCount = 0;
-  let failedOther = 0;
-  const blockedUsers = [];
-  const chunkSize = 25;
-
-  for (let i = 0; i < users.length; i += chunkSize) {
-    const chunk = users.slice(i, i + chunkSize);
-    await Promise.all(
-      chunk.map(async (u) => {
-        try {
-          await ctx.telegram.copyMessage(u._id, state.chat_id, state.message_id, copyOpts);
-          success++;
-        } catch (e) {
-          const code = e && e.response ? e.response.error_code : 0;
-          const desc = (e && e.description) ? e.description.toLowerCase() : '';
-          if (code === 429 && e.response && e.response.parameters && e.response.parameters.retry_after) {
-            const waitSec = e.response.parameters.retry_after;
-            await sleep((waitSec + 1) * 1000);
-            try {
-              await ctx.telegram.copyMessage(u._id, state.chat_id, state.message_id, copyOpts);
-              success++;
-            } catch (retryErr) {
-              const rDesc = (retryErr && retryErr.description) ? retryErr.description.toLowerCase() : '';
-              if (rDesc.includes('blocked') || rDesc.includes('deactivated')) {
-                blockedCount++;
-                blockedUsers.push(u._id);
-              } else {
-                failedOther++;
-              }
-            }
-          } else if (desc.includes('blocked') || desc.includes('deactivated')) {
-            blockedCount++;
-            blockedUsers.push(u._id);
-          } else {
-            failedOther++;
-          }
-        }
-      })
-    );
-
-    if (i + chunkSize < users.length) {
-      await sleep(1000);
-    }
-  }
-
-  if (blockedUsers.length > 0) {
-    db.collection('users').deleteMany({ _id: { $in: blockedUsers } })
-      .catch(err => console.error('Cleanup blocked users error:', err.message));
-  }
-
-  const summaryText =
-    `Broadcast Done!\n\n` +
-    `Total: ${users.length}\n` +
-    `Sent: ${success}\n` +
-    `Blocked: ${blockedCount}\n` +
-    `Failed: ${failedOther}`;
-
-  return ctx.telegram.editMessageText(
-    ctx.chat.id,
-    statusMsg.message_id,
-    null,
-    summaryText
+  await db.collection('broadcast_jobs').updateOne(
+    { _id: jobId },
+    { $set: { status: 'running', updated_at: new Date() } }
   );
+
+  await ctx.answerCbQuery('Resuming...');
+  const statusMsgId = ctx.callbackQuery.message.message_id;
+  await ctx.editMessageText(`Resuming... ${job.sent + job.blocked + job.failed} / ${job.total}`).catch(() => {});
+  return runBroadcastJob(ctx, db, job, statusMsgId);
+});
+
+bot.action(/^bc_stop_(.+)$/, async (ctx) => {
+  if (!ctx.from || String(ctx.from.id) !== ADMIN_ID) return ctx.answerCbQuery('Unauthorized');
+  const jobId = ctx.match[1];
+  const db = await getDb();
+  await db.collection('broadcast_jobs').updateOne(
+    { _id: jobId },
+    { $set: { status: 'cancelled', updated_at: new Date() } }
+  );
+  await ctx.answerCbQuery('Stopped');
+  return ctx.editMessageText('Broadcast stopped.').catch(() => {});
 });
 
 bot.action(/^(toggle_fsub|toggle_protect|toggle_autodel)$/, async (ctx) => {
